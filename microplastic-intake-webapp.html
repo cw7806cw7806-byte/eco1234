@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>미세플라스틱 누적 섭취 추정 웹앱</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif; margin: 22px; background:#f8fafc; }
+    h1 { margin:0 0 8px 0; font-size:24px; }
+    .tip { color:#555; font-size:13px; }
+    .row { display:grid; grid-template-columns: 1fr; gap: 14px; }
+    @media (min-width: 1100px) { .row { grid-template-columns: 1fr 1fr; } }
+    .card { background:#fff; border:1px solid #e5e7eb; border-radius:14px; padding:16px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+    label { font-size:13px; color:#111; margin-right:6px; }
+    input[type="number"], input[type="date"], input[type="text"], select { padding:7px 9px; border:1px solid #d1d5db; border-radius:10px; }
+    input[type="file"] { font-size:14px; }
+    .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    .metrics { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:10px; }
+    .metric { background:#f9fafb; border:1px solid #eef2f7; border-radius:12px; padding:12px; }
+    .metric h3 { margin:0; font-size:12px; color:#6b7280; }
+    .metric p { margin:6px 0 0 0; font-size:20px; font-weight:700; }
+    table { width:100%; border-collapse: collapse; }
+    th, td { border-bottom:1px solid #eee; padding:8px; font-size:13px; text-align:left; }
+    th { background:#fafafa; position:sticky; top:0; }
+    .btn { border:1px solid #d1d5db; background:#fff; padding:8px 10px; border-radius:10px; cursor:pointer; }
+    .btn:disabled { opacity:.5; cursor:not-allowed; }
+    .footer { margin-top:18px; font-size:12px; color:#666; }
+  </style>
+</head>
+<body>
+  <h1>미세플라스틱 누적 섭취 추정 웹앱</h1>
+  <div class="tip">CSV 열 예시: <b>일자, 섭취비율</b> (섭취비율은 % 또는 0~1 값). 단위는 사용자 지정(개수/입자수, mg 등)</div>
+
+  <section class="card">
+    <div class="controls">
+      <input id="fileInput" type="file" accept=".csv">
+      <label>기준(한 끼) 미세플라스틱:</label><input id="baseline" type="number" step="any" value="100">
+      <select id="unit">
+        <option value="개">개(입자)</option>
+        <option value="mg">mg</option>
+        <option value="g">g</option>
+      </select>
+      <label>하루 끼니 수:</label><input id="mealsPerDay" type="number" min="1" value="3">
+      <label>월 일수:</label><input id="daysPerMonth" type="number" min="1" value="30">
+      <button class="btn" id="downloadCSV" disabled>계산 결과 다운로드 (CSV)</button>
+    </div>
+  </section>
+
+  <section class="row">
+    <div class="card">
+      <div class="metrics">
+        <div class="metric"><h3>기준(한 끼)</h3><p id="mBase">-</p></div>
+        <div class="metric"><h3>평균 섭취비율</h3><p id="mRatio">-</p></div>
+        <div class="metric"><h3>하루 평균(3회)</h3><p id="mDaily">-</p></div>
+        <div class="metric"><h3>월 누적 추정</h3><p id="mMonthly">-</p></div>
+      </div>
+    </div>
+    <div class="card">
+      <canvas id="lineDaily" height="200"></canvas>
+    </div>
+    <div class="card">
+      <canvas id="lineCumu" height="220"></canvas>
+    </div>
+    <div class="card">
+      <h3 style="margin:0 0 8px 0;">데이터 미리보기</h3>
+      <div style="max-height:320px; overflow:auto;">
+        <table id="preview">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <div class="footer">* 기준(한 끼) 값은 단위 자유 입력입니다(개수/입자수, mg 등). 섭취비율이 60이라면 60%로 해석합니다. 0.6이면 60%로 변환합니다.</div>
+
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+
+  <script>
+    let rows = [];
+    let computed = [];
+    let dailyChart, cumuChart;
+
+    const els = {
+      file: document.getElementById('fileInput'),
+      baseline: document.getElementById('baseline'),
+      unit: document.getElementById('unit'),
+      meals: document.getElementById('mealsPerDay'),
+      monthdays: document.getElementById('daysPerMonth'),
+      mBase: document.getElementById('mBase'),
+      mRatio: document.getElementById('mRatio'),
+      mDaily: document.getElementById('mDaily'),
+      mMonthly: document.getElementById('mMonthly'),
+      head: document.querySelector('#preview thead'),
+      body: document.querySelector('#preview tbody'),
+      download: document.getElementById('downloadCSV'),
+    };
+
+    els.file.addEventListener('change', handleFile);
+    [els.baseline, els.unit, els.meals, els.monthdays].forEach(e => e.addEventListener('change', recalc));
+    document.getElementById('downloadCSV').addEventListener('click', downloadCSV);
+
+    function handleFile() {
+      const f = els.file.files[0];
+      if (!f) return;
+      Papa.parse(f, { header:true, skipEmptyLines:true, complete: (res) => {
+        const raw = res.data.map(normalizeKeys);
+        const needed = ['일자','섭취비율'];
+        const cols = Object.keys(raw[0] || {});
+        if (!needed.every(k => cols.includes(k))) {
+          mapColumns(cols, needed).then(map => {
+            rows = raw.map(r => ({
+              일자: parseDate(r[map['일자']]),
+              섭취비율: toRatio(r[map['섭취비율']]),
+            })).filter(r => r.일자);
+            recalc();
+          });
+        } else {
+          rows = raw.map(r => ({
+            일자: parseDate(r['일자']),
+            섭취비율: toRatio(r['섭취비율']),
+          })).filter(r => r.일자);
+          recalc();
+        }
+      }});
+    }
+
+    function normalizeKeys(obj) {
+      const o = {}; for (const k in obj) { o[String(k).trim()] = obj[k]; } return o;
+    }
+    function mapColumns(cols, needed) {
+      return new Promise(resolve => {
+        const mapping = {};
+        needed.forEach(n => {
+          const guess = cols.find(c => c.includes(n)) || cols[0];
+          const ans = prompt(`업로드한 CSV의 열 중 "${n}"에 해당하는 열 이름을 선택/입력하세요.\n존재하는 열:\n- ${cols.join('\n- ')}\n\n[추천] ${guess}`, guess);
+          mapping[n] = ans || guess;
+        });
+        resolve(mapping);
+      });
+    }
+    function parseDate(s) {
+      const t = String(s||'').trim().replace(/[./]/g,'-');
+      const d = new Date(t);
+      return isNaN(d) ? null : d;
+    }
+    function toRatio(v) {
+      if (v==null) return 0;
+      const num = Number(String(v).replace(/[^0-9.+-]/g,''));
+      if (isNaN(num)) return 0;
+      // if 0~1, treat as ratio, if >=1 assume percent
+      return num <= 1 ? num : (num/100);
+    }
+
+    function recalc() {
+      if (!rows.length) return;
+      const base = Number(els.baseline.value) || 0;
+      const unit = els.unit.value;
+      const meals = Math.max(1, Number(els.meals.value)||3);
+      const monthdays = Math.max(1, Number(els.monthdays.value)||30);
+
+      const byDate = rows.slice().sort((a,b)=>a.일자 - b.일자).map(r => {
+        const perMeal = base * r.섭취비율;          // 한 끼 기준 × 섭취비율
+        const perDay  = perMeal * meals;            // 하루 n회
+        return { 날짜: r.일자.toISOString().slice(0,10), 섭취비율: r.섭취비율, 한끼: perMeal, 하루합: perDay };
+      });
+
+      // 누적
+      let cumu = 0;
+      computed = byDate.map(r => {
+        cumu += r.하루합;
+        return { ...r, 누적합: cumu };
+      });
+
+      // 메트릭
+      const avgRatio = average(computed.map(x => x.섭취비율));
+      els.mBase.textContent   = fmt(base) + ' ' + unit + '/끼';
+      els.mRatio.textContent  = (avgRatio*100).toFixed(1) + '%';
+      els.mDaily.textContent  = fmt(base * avgRatio * meals) + ' ' + unit + '/일';
+      els.mMonthly.textContent= fmt((base * avgRatio * meals) * monthdays) + ' ' + unit + '/월';
+
+      // 표시
+      renderTable(computed);
+      renderCharts(computed, unit);
+      els.download.disabled = computed.length === 0;
+    }
+
+    function average(arr){ return arr.length ? arr.reduce((a,b)=>a+b,0)/arr.length : 0; }
+    function fmt(n){ return (n||0).toLocaleString('ko-KR', { maximumFractionDigits: 2 }); }
+
+    function renderTable(rows){
+      const headCols = ['날짜','섭취비율(%)','한끼','하루합','누적합'];
+      els.head.innerHTML = '<tr>' + headCols.map(h=>`<th>${h}</th>`).join('') + '</tr>';
+      els.body.innerHTML = rows.map(r => `
+        <tr>
+          <td>${r.날짜}</td>
+          <td>${(r.섭취비율*100).toFixed(1)}</td>
+          <td>${fmt(r.한끼)}</td>
+          <td>${fmt(r.하루합)}</td>
+          <td>${fmt(r.누적합)}</td>
+        </tr>
+      `).join('');
+    }
+
+    function renderCharts(rows, unit){
+      // Daily chart: per-meal and per-day
+      const labels = rows.map(r => r.날짜);
+      const perMeal = rows.map(r => r.한끼);
+      const perDay = rows.map(r => r.하루합);
+      const cumu = rows.map(r => r.누적합);
+
+      if (dailyChart) dailyChart.destroy();
+      dailyChart = new Chart(document.getElementById('lineDaily'), {
+        type: 'line',
+        data: { labels, datasets: [
+          { label: '한끼', data: perMeal, yAxisID: 'y1', tension: .2 },
+          { label: '하루합', data: perDay, yAxisID: 'y1', tension: .2 }
+        ]},
+        options: {
+          responsive: true,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { position: 'bottom' } },
+          scales: { y1: { title:{display:true, text: '양 ('+unit+')' } } }
+        }
+      });
+
+      if (cumuChart) cumuChart.destroy();
+      cumuChart = new Chart(document.getElementById('lineCumu'), {
+        type: 'line',
+        data: { labels, datasets: [
+          { label: '누적합', data: cumu, tension: .2 }
+        ]},
+        options: {
+          responsive: true,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { position: 'bottom' } },
+          scales: { y: { title:{display:true, text: '누적 ('+unit+')' } } }
+        }
+      });
+    }
+
+    function downloadCSV(){
+      if (!computed.length) return;
+      const header = ['날짜','섭취비율','한끼','하루합','누적합'];
+      const lines = computed.map(r => [r.날짜, r.섭취비율.toFixed(4), r.한끼, r.하루합, r.누적합].map(csvCell).join(','));
+      const csv = [header.join(','), ...lines].join('\\n');
+      const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '미세플라스틱_누적_추정.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+    function csvCell(s){
+      const v = String(s).replace(/"/g,'""');
+      return /[",\\n]/.test(v) ? `"${v}"` : v;
+    }
+  </script>
+</body>
+</html>
